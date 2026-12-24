@@ -1,0 +1,123 @@
+name: INF-02 CX.7.A.R4 Source Trust V3
+'on':
+  workflow_dispatch: {}
+permissions: {}
+concurrency:
+  group: inf-02-cx-7-a-source-trust
+  cancel-in-progress: false
+jobs:
+  inspect:
+    if: ${{ github.repository == 'adswgroup/dmental-infra-lab' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_type == 'branch' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Verificación documental Debian sin admisión
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C
+          [[ "$GITHUB_REPOSITORY" == adswgroup/dmental-infra-lab ]]
+          readonly authorized_ref='refs/heads/main'
+          [[ -n "$authorized_ref" && "$GITHUB_REF" == "$authorized_ref" && "$GITHUB_REF_TYPE" == branch ]]
+          for tool in bash mktemp mkdir rm curl stat sha256sum dpkg-deb python3 gpg; do
+            type -P "$tool" >/dev/null || exit 1
+          done
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          export GNUPGHOME="$work/gnupg"
+          mkdir "$GNUPGHOME"
+          fetch() {
+            local url="https://deb.debian.org/debian/pool/main/$1/$2" rc=0
+            curl -q --proto '=https' --max-redirs 0 --retry 0 --fail --silent --connect-timeout 10 --max-time 60 --max-filesize "$3" -o "$2" -w '%{http_code}\n%header{content-length}\n%header{age}\n%header{retry-after}\n' "$url" > metrics 2>/dev/null || rc=$?
+            python3 -I - "$2" "$rc" <<'PYHTTP'
+          import pathlib, re, sys
+          code, length, age, retry, end = pathlib.Path('metrics').read_bytes().split(b'\n')
+          if end or not re.fullmatch(rb'[0-9]{3}', code):
+              raise SystemExit(1)
+          def numeric(value):
+              return value.decode('ascii') if re.fullmatch(rb'[0-9]{1,12}', value) else '-'
+          print(f'file={sys.argv[1]} curl={sys.argv[2]} HTTP={numeric(code)} '
+                f'Content-Length={numeric(length)} Age={numeric(age)} Retry-After={numeric(retry)}')
+          if code != b'200' or sys.argv[2] != '0':
+              raise SystemExit(1)
+          PYHTTP
+            [[ $(stat -c %s -- "$2") == "$3" ]]
+            printf '%s  %s\n' "$4" "$2" | sha256sum --check --strict -
+          }
+          deb=debian-tag2upload-keyring_1.3_all.deb
+          dsc=bubblewrap_0.13.1-1.dsc
+          src=bubblewrap_0.13.1.orig.tar.xz
+          size=129472
+          digest=0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d
+          signer=374D8CE4DB96E9CBD4C0972A606D084E4683C079
+          fetch d/debian-tag2upload-keyring "$deb" 4548 81c426f2f48bbb11735c8fab8629837c3d8e282d107c3f70e397586fbee34828
+          dpkg-deb --fsys-tarfile "$deb" > data.tar
+          python3 -I - <<'PY'
+          import tarfile, shutil
+          with tarfile.open('data.tar','r:') as archive:
+              member, = [m for m in archive if m.name == './usr/share/keyrings/debian-tag2upload.pgp']
+              if not member.isfile() or member.size <= 0:
+                  raise SystemExit(1)
+              with archive.extractfile(member) as stream, open('ring.pgp','xb') as out:
+                  shutil.copyfileobj(stream,out)
+          PY
+          fetch b/bubblewrap "$dsc" 2601 3bb4fa6450f37fdce778a89e167bad13b4407bc039bc5131f1d3c6be669aef8e
+          gpg=(gpg --no-options --batch --no-tty --no-auto-key-retrieve --auto-key-locate clear --disable-dirmngr)
+          "${gpg[@]}" --import ring.pgp
+          "${gpg[@]}" --with-colons --with-fingerprint --with-subkey-fingerprint --list-keys > keys
+          "${gpg[@]}" --status-fd 3 --output signed.txt --decrypt "$dsc" 3>status
+          python3 -I - "$signer" "$src" "$size" "$digest" <<'PY'
+          import sys,time,pathlib
+          signer,src,size,digest=sys.argv[1:]
+          def require(ok):
+              if not ok:
+                  raise SystemExit("STOP: verificación incompleta")
+          def lines(path):
+              return pathlib.Path(path).read_text('utf-8').split('\n')
+          require(pathlib.Path('bubblewrap_0.13.1-1.dsc').read_bytes().startswith(b'-----BEGIN PGP SIGNED MESSAGE-----\n'))
+          records=[line.split() for line in lines('status') if line]
+          allowed={'NEWSIG','KEY_CONSIDERED','SIG_ID','GOODSIG','VALIDSIG','TRUST_UNDEFINED','TRUST_UNKNOWN','TRUST_FULLY','TRUST_MARGINAL','TRUST_ULTIMATE','PLAINTEXT','PLAINTEXT_LENGTH'}
+          require(all(r[0]=='[GNUPG:]' and r[1] in allowed for r in records))
+          for tag in ('NEWSIG','GOODSIG','VALIDSIG','PLAINTEXT'):
+              require(sum(r[1]==tag for r in records)==1)
+          v,=[r[2:] for r in records if r[1]=='VALIDSIG']
+          now=int(time.time())
+          require(len(v)==10 and v[0]==signer and v[8]=='01' and v[7] in {'8','9','10'})
+          signed=int(v[2])
+          require(0<signed<=now and (v[3]=='0' or int(v[3])>now))
+          keys={}
+          for line in lines('keys'):
+              f=line.split(':')
+              if f[0] in ('pub','sub'):
+                  key=f
+              elif f[0]=='fpr':
+                  require(f[9] not in keys)
+                  keys[f[9]]=key
+          for fp in {signer,v[9]}:
+              k=keys[fp]
+              require(k[1] in ('-','q','o','m','f','u') and 'D' not in k[11])
+              require(0<int(k[5])<=signed and (k[6] in ('','0') or int(k[6])>now))
+          require(keys[v[9]][0]=='pub' and 's' in keys[signer][11])
+          body=lines('signed.txt')
+          for field, expected in [('source','Source: bubblewrap'), ('version','Version: 0.13.1-1')]:
+              index, = [i for i, line in enumerate(body)
+                        if line.partition(':')[0].strip().lower() == field and ':' in line]
+              require(body[index] == expected)
+              require(not body[index+1:index+2] or not body[index+1].startswith((' ','\t')))
+          require(sum(l.lower().startswith('checksums-sha256:') for l in body)==1)
+          rows=[]
+          for line in body[body.index('Checksums-Sha256:')+1:]:
+              if not line.startswith((' ','\t')):
+                  break
+              h,n,name=line.split()
+              if name==src:
+                  rows.append((h,n))
+          require(rows==[(digest,size)])
+          PY
+          fetch b/bubblewrap "$src" "$size" "$digest"
+          echo 'DEBIAN_CORROBORATION_PASS'
+          echo 'SOURCE_ADMISSION_BLOCKED'
+          echo 'STOP: fuente no admitida. Pendientes firma upstream y árbol Git.'
+          exit 1
