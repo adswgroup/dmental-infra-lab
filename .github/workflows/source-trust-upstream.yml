@@ -1,0 +1,189 @@
+name: INF-02 CX.7.B Upstream evidence only
+'on':
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'adswgroup/dmental-infra-lab' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Inspect candidate without checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          export GNUPGHOME="$work/gnupg"
+          mkdir "$GNUPGHOME"
+          ulimit -v 2097152
+          python3 -I -u - <<'PY'
+          import hashlib
+          import io
+          import os
+          import re
+          import subprocess
+          import tarfile
+          import time
+          from pathlib import Path
+
+          FP = "252C6FEA78A69D3BC0AD458A616C5BDC0C29AB04"
+          SHA = "0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d"
+          TAG = "v0.13.1"
+          ROOT = "bubblewrap-0.13.1"
+
+
+          def require(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+
+
+          def run(*args, **kwargs):
+              return subprocess.check_output(args, **kwargs)
+
+
+          def fetch(url, path, limit):
+              code = run("curl", "-q", "--proto", "=https", "-fsS", "--max-time", "60",
+                         "--max-filesize", str(limit), "-o", path, "-w", "%{http_code}", url)
+              require(code == b"200" and 0 < Path(path).stat().st_size <= limit, "HTTP/size")
+
+
+          def signature(status, now):
+              rows = [line.split() for line in status.splitlines()]
+              allowed = {b"NEWSIG", b"KEY_CONSIDERED", b"SIG_ID", b"GOODSIG", b"VALIDSIG",
+                         b"TRUST_UNDEFINED", b"TRUST_UNKNOWN"}
+              require(all(len(r) >= 2 and r[0] == b"[GNUPG:]" and r[1] in allowed
+                          for r in rows), "unexpected GPG status")
+              for field in (b"NEWSIG", b"GOODSIG", b"VALIDSIG"):
+                  require(sum(r[1] == field for r in rows) == 1, "signature count")
+              v, = [r[2:] for r in rows if r[1] == b"VALIDSIG"]
+              require(len(v) == 10 and v[9] == FP.encode() and re.fullmatch(b"[A-F0-9]{40}", v[0])
+                      and v[7] in (b"8", b"9", b"10") and v[8] == b"00"
+                      and 0 < int(v[2]) <= now and (v[3] == b"0" or int(v[3]) > now),
+                      "signer, digest, class or time")
+              return v[0].decode()
+
+
+          def compare(archive, expected):
+              seen = set()
+              total = 0
+              with tarfile.open(fileobj=archive, mode="r|xz") as stream:
+                  for i, m in enumerate(stream):
+                      parts = m.name.split("/")
+                      require(i < 10000 and parts[0] == ROOT and m.name not in seen
+                              and all(p not in ("", ".", "..") for p in parts), "archive path")
+                      seen.add(m.name)
+                      if m.isdir():
+                          require(m.size == 0, "directory")
+                          continue
+                      total += m.size
+                      require(m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not m.sparse
+                              and 0 <= m.size and total <= 16777216, "type or size")
+                      path = "/".join(parts[1:]).encode()
+                      data = stream.extractfile(m).read()
+                      mode = b"100755" if m.mode & 0o111 else b"100644"
+                      require(expected.pop(path, None) == (mode, data), "extra or different file")
+              require(not expected and total > 0, "missing or empty tree")
+
+
+          def reject(fn, *args):
+              try:
+                  fn(*args)
+              except ValueError:
+                  return
+              raise RuntimeError("negative test accepted")
+
+
+          def tests():
+              status = (f"[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG test\n"
+                        f"[GNUPG:] VALIDSIG {FP} date 10 0 4 0 1 8 00 {FP}\n").encode()
+              signature(status, 20)
+              for bad in (b"", status * 2, status + b"[GNUPG:] REVKEYSIG\n",
+                          status.replace(FP.encode(), b"A"*40), status.replace(b"8 00", b"2 00"),
+                          status.replace(b"10 0", b"10 15")):
+                  reject(signature, bad, 20)
+              reject(signature, status, 9)
+
+              def sample(*names):
+                  buf = io.BytesIO()
+                  with tarfile.open(fileobj=buf, mode="w:xz") as tar:
+                      for name in names:
+                          item = tarfile.TarInfo(ROOT + "/" + name)
+                          item.size = 1
+                          if name == "link":
+                              item.type = tarfile.SYMTYPE
+                              item.size = 0
+                          tar.addfile(item, io.BytesIO(b"x"))
+                  buf.seek(0)
+                  return buf
+
+              tree = {b"a": (b"100644", b"x")}
+              compare(sample("a"), tree.copy())
+              for names in [(), ("a", "a"), ("../a",), ("a", "link"), ("a", "b")]:
+                  reject(compare, sample(*names), tree.copy())
+              reject(compare, sample("a"), {b"a": (b"100644", b"y")})
+              reject(compare, sample("a"), {b"a": (b"100755", b"x")})
+              print("SYNTHETIC_TESTS_PASS", flush=True)
+
+
+          def inspect():
+              fetch("https://deb.debian.org/debian/pool/main/b/bubblewrap/"
+                    "bubblewrap_0.13.1.orig.tar.xz", "src", 129472)
+              data = Path("src").read_bytes()
+              require(len(data) == 129472 and hashlib.sha256(data).hexdigest() == SHA, "source")
+              print("archive", len(data), SHA)
+              fetch("https://keys.openpgp.org/vks/v1/by-fingerprint/" + FP, "key", 1048576)
+              gpg = ["gpg", "--no-options", "--batch", "--no-auto-key-retrieve", "--disable-dirmngr"]
+              listing = run(*gpg, "--with-colons", "--show-keys", "key", stderr=subprocess.DEVNULL)
+              records = [line.split(b":") for line in listing.splitlines()]
+              require([r[0] for r in records if r[0] in (b"pub", b"sec", b"ssb")] == [b"pub"]
+                      and next(r[9] for r in records if r[0] == b"fpr") == FP.encode(), "primary")
+              run(*gpg, "--import", "key", stderr=subprocess.DEVNULL)
+              run("git", "init", "--bare", "-q", "repo")
+
+              def git(*args):
+                  return run("git", "--git-dir=repo", *args, stderr=subprocess.DEVNULL)
+
+              ref = "refs/tags/" + TAG
+              git("-c", "fetch.fsckObjects=true", "-c", "http.followRedirects=false",
+                  "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
+                  "https://github.com/containers/bubblewrap.git", ref + ":" + ref)
+              tag, commit, tree = [git("rev-parse", "--verify", ref + "^{" + kind + "}").strip().decode()
+                                   for kind in ("tag", "commit", "tree")]
+              print("candidate tag", tag, "commit", commit, "tree", tree)
+              raw = git("cat-file", "tag", tag)
+              require(raw.startswith(f"object {commit}\ntype commit\ntag {TAG}\n".encode())
+                      and raw.count(b"-----BEGIN PGP SIGNATURE-----") == 1
+                      and raw.endswith(b"-----END PGP SIGNATURE-----\n"), "signed tag")
+              offset = raw.index(b"-----BEGIN PGP SIGNATURE-----")
+              Path("payload").write_bytes(raw[:offset])
+              Path("sig").write_bytes(raw[offset:])
+              status = run(*gpg, "--status-fd", "1", "--verify", "sig", "payload",
+                           stderr=subprocess.DEVNULL)
+              print("candidate primary", FP, "signing key", signature(status, int(time.time())))
+              expected = {}
+              total = 0
+              for row in git("ls-tree", "-rz", "-l", tree).split(b"\0")[:-1]:
+                  meta, path = row.split(b"\t", 1)
+                  mode, kind, oid, size = meta.split()
+                  total += int(size)
+                  require(kind == b"blob" and mode in (b"100644", b"100755")
+                          and path not in expected and total <= 16777216 and len(expected) < 10000,
+                          "unsupported tree")
+                  expected[path] = (mode, git("cat-file", "blob", oid))
+              compare(io.BytesIO(data), expected)
+              print("TAG_TREE_FILES_MATCH")
+
+
+          tests()
+          inspect()
+          PY
+      - name: Keep admission closed
+        if: always()
+        shell: bash
+        run: |
+          echo SOURCE_ADMISSION_BLOCKED
+          exit 1
