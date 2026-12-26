@@ -34,6 +34,9 @@ jobs:
           SHA = "0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d"
           TAG = "v0.13.1"
           ROOT = "bubblewrap-0.13.1"
+          EXPECTED_TAG = "46ec5c413a3c1da265624ddac3a715b4d1bc487d"
+          EXPECTED_COMMIT = "362936aea0d5c6e70f7af75d2d44b5a914cb4ba2"
+          EXPECTED_TREE = "1f8ca393ab603ad2b03dc04ab6c1b2c64594f4fe"
 
 
           def require(ok, reason):
@@ -49,6 +52,11 @@ jobs:
               code = run("curl", "-q", "--proto", "=https", "-fsS", "--max-time", "60",
                          "--max-filesize", str(limit), "-o", path, "-w", "%{http_code}", url)
               require(code == b"200" and 0 < Path(path).stat().st_size <= limit, "HTTP/size")
+
+
+          def verify_ids(tag, commit, tree):
+              require((tag, commit, tree) == (EXPECTED_TAG, EXPECTED_COMMIT, EXPECTED_TREE),
+                      "pinned upstream object mismatch")
 
 
           def signature(status, now):
@@ -98,6 +106,10 @@ jobs:
 
 
           def tests():
+              verify_ids(EXPECTED_TAG, EXPECTED_COMMIT, EXPECTED_TREE)
+              reject(verify_ids, "0"*40, EXPECTED_COMMIT, EXPECTED_TREE)
+              reject(verify_ids, EXPECTED_TAG, "0"*40, EXPECTED_TREE)
+              reject(verify_ids, EXPECTED_TAG, EXPECTED_COMMIT, "0"*40)
               status = (f"[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG test\n"
                         f"[GNUPG:] VALIDSIG {FP} date 10 0 4 0 1 8 00 {FP}\n").encode()
               signature(status, 20)
@@ -154,6 +166,8 @@ jobs:
               tag, commit, tree = [git("rev-parse", "--verify", ref + "^{" + kind + "}").strip().decode()
                                    for kind in ("tag", "commit", "tree")]
               print("candidate tag", tag, "commit", commit, "tree", tree)
+              verify_ids(tag, commit, tree)
+              print("PINNED_UPSTREAM_OBJECTS_MATCH")
               raw = git("cat-file", "tag", tag)
               require(raw.startswith(f"object {commit}\ntype commit\ntag {TAG}\n".encode())
                       and raw.count(b"-----BEGIN PGP SIGNATURE-----") == 1
@@ -169,6 +183,10 @@ jobs:
               for row in git("ls-tree", "-rz", "-l", tree).split(b"\0")[:-1]:
                   meta, path = row.split(b"\t", 1)
                   mode, kind, oid, size = meta.split()
+                  # Keep the no-link policy until human review; never create or follow links.
+                  if mode == b"120000":
+                      print("SOURCE_TREE_SYMLINK_BLOCKED", repr(path))
+                      raise ValueError("symbolic links require separate human review")
                   total += int(size)
                   require(kind == b"blob" and mode in (b"100644", b"100755")
                           and path not in expected and total <= 16777216 and len(expected) < 10000,
