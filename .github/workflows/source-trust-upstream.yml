@@ -1,0 +1,313 @@
+name: INF-02 CX.7.B Upstream evidence only
+'on':
+  workflow_dispatch: {}
+permissions: {}
+jobs:
+  inspect:
+    if: github.repository == 'adswgroup/dmental-infra-lab' && github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main' && github.ref_type == 'branch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Inspect candidate without checkout
+        shell: bash
+        run: |
+          set -euo pipefail
+          umask 077
+          export LC_ALL=C GIT_CONFIG_NOSYSTEM=1 GIT_CONFIG_GLOBAL=/dev/null GIT_TERMINAL_PROMPT=0
+          work=$(mktemp -d)
+          trap 'rm -rf -- "$work"' EXIT
+          cd "$work"
+          export GNUPGHOME="$work/gnupg"
+          mkdir "$GNUPGHOME"
+          ulimit -v 2097152
+          python3 -I -u - <<'PY'
+          import hashlib
+          import io
+          import os
+          import subprocess
+          import tarfile
+          import time
+          from pathlib import Path
+
+          FP = "252C6FEA78A69D3BC0AD458A616C5BDC0C29AB04"
+          # Independently corroborated primary and actual signature fingerprints.
+          SIGNING_FP = "252C6FEA78A69D3BC0AD458A616C5BDC0C29AB04"
+          SHA = "0e85c8702248b8dd64144f594147553650cdd0e4c951690345faace79c217c4d"
+          TAG = "v0.13.1"
+          ROOT = "bubblewrap-0.13.1"
+          EXPECTED_TAG = "46ec5c413a3c1da265624ddac3a715b4d1bc487d"
+          EXPECTED_COMMIT = "362936aea0d5c6e70f7af75d2d44b5a914cb4ba2"
+          EXPECTED_TREE = "1f8ca393ab603ad2b03dc04ab6c1b2c64594f4fe"
+          LICENSE_LINKS = {b"COPYING.LIB": b"COPYING", b"LICENSE": b"COPYING"}
+          LICENSE_LINK_BLOB = b"d24842f3cdcf2e447f9a7a26fa387ad63f5c4b91"
+
+
+          def require(ok, reason):
+              if not ok:
+                  raise ValueError(reason)
+
+
+          def run(*args, **kwargs):
+              return subprocess.check_output(args, **kwargs)
+
+
+          def fetch(url, path, limit):
+              code = run("curl", "-q", "--proto", "=https", "-fsS", "--max-time", "60",
+                         "--max-filesize", str(limit), "-o", path, "-w", "%{http_code}", url)
+              require(code == b"200" and 0 < Path(path).stat().st_size <= limit, "HTTP/size")
+
+
+          def verify_ids(tag, commit, tree):
+              require((tag, commit, tree) == (EXPECTED_TAG, EXPECTED_COMMIT, EXPECTED_TREE),
+                      "pinned upstream object mismatch")
+
+
+          def signature(status, now):
+              rows = [line.split() for line in status.splitlines()]
+              allowed = {b"NEWSIG", b"KEY_CONSIDERED", b"SIG_ID", b"GOODSIG", b"VALIDSIG",
+                         b"TRUST_UNDEFINED", b"TRUST_UNKNOWN"}
+              require(all(len(r) >= 2 and r[0] == b"[GNUPG:]" and r[1] in allowed
+                          for r in rows), "unexpected GPG status")
+              for field in (b"NEWSIG", b"GOODSIG", b"VALIDSIG"):
+                  require(sum(r[1] == field for r in rows) == 1, "signature count")
+              v, = [r[2:] for r in rows if r[1] == b"VALIDSIG"]
+              require(len(v) == 10 and v[9] == FP.encode() and v[0] == SIGNING_FP.encode()
+                      and v[7] in (b"8", b"9", b"10") and v[8] == b"00"
+                      and 0 < int(v[2]) <= now and (v[3] == b"0" or int(v[3]) > now),
+                      "signer, digest, class or time")
+              return v[0].decode()
+
+
+          def license_link(path, target, size, sparse):
+              # Compare only exact, root-level, pinned link metadata. Never dereference.
+              require(path in LICENSE_LINKS and target == LICENSE_LINKS[path]
+                      and size == 0 and not sparse, "unapproved symbolic link metadata")
+              return (b"120000", target)
+
+
+          def git_link_header(path, oid, size):
+              require(path in LICENSE_LINKS and oid == LICENSE_LINK_BLOB
+                      and size == len(LICENSE_LINKS[path]), "unexpected Git link")
+
+
+          def verify_tree_links(expected):
+              links = {p: data for p, (mode, data) in expected.items() if mode == b"120000"}
+              require(links == LICENSE_LINKS, "pinned license link set")
+              target = expected.get(b"COPYING")
+              require(target is not None and target[0] == b"100644", "license target must be regular")
+
+
+          def compare(archive, expected):
+              # Keep a snapshot of declared paths so a directory cannot replace a file.
+              declared = set(expected)
+              seen = set()
+              total = 0
+              with tarfile.open(fileobj=archive, mode="r|xz") as stream:
+                  for i, m in enumerate(stream):
+                      parts = m.name.split("/")
+                      require(i < 10000 and parts[0] == ROOT and m.name not in seen
+                              and all(p not in ("", ".", "..") for p in parts), "archive path")
+                      seen.add(m.name)
+                      relative = parts[1:]
+                      path = "/".join(relative).encode()
+                      require(not (len(relative) > 1 and relative[0].encode() in LICENSE_LINKS),
+                              "member below symbolic link")
+                      if m.isdir():
+                          require(m.size == 0 and path not in declared, "directory or path conflict")
+                          continue
+                      if m.issym():
+                          # Only read TarInfo fields; no extractfile(), extract(), or link creation.
+                          value = license_link(path, m.linkname.encode(), m.size, m.sparse)
+                          require(expected.pop(path, None) == value, "symbolic link differs from tree")
+                          continue
+                      total += m.size
+                      require(m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not m.sparse
+                              and 0 <= m.size and total <= 16777216, "type or size")
+                      require(path not in LICENSE_LINKS, "license link replaced by regular file")
+                      data = stream.extractfile(m).read()
+                      mode = b"100755" if m.mode & 0o111 else b"100644"
+                      require(expected.pop(path, None) == (mode, data), "extra or different file")
+              require(not expected and total > 0, "missing or empty tree")
+
+
+          def reject(fn, *args):
+              try:
+                  fn(*args)
+              except ValueError:
+                  return
+              raise RuntimeError("negative test accepted")
+
+
+          def tests():
+              verify_ids(EXPECTED_TAG, EXPECTED_COMMIT, EXPECTED_TREE)
+              reject(verify_ids, "0"*40, EXPECTED_COMMIT, EXPECTED_TREE)
+              reject(verify_ids, EXPECTED_TAG, "0"*40, EXPECTED_TREE)
+              reject(verify_ids, EXPECTED_TAG, EXPECTED_COMMIT, "0"*40)
+              status = (f"[GNUPG:] NEWSIG\n[GNUPG:] GOODSIG test\n"
+                        f"[GNUPG:] VALIDSIG {FP} date 10 0 4 0 1 8 00 {FP}\n").encode()
+              signature(status, 20)
+              for bad in (b"", status * 2, status + b"[GNUPG:] REVKEYSIG\n",
+                          status.replace(FP.encode(), b"A"*40), status.replace(b"8 00", b"2 00"),
+                          status.replace(b"10 0", b"10 15")):
+                  reject(signature, bad, 20)
+              reject(signature, status, 9)
+              # A different signing subkey must fail even with the expected primary key.
+              reject(signature, status.replace(FP.encode(), b"A"*40, 1), 20)
+              # An expected signing key with a different primary key must also fail.
+              reject(signature, status.rsplit(FP.encode(), 1)[0] + b"A"*40 + b"\n", 20)
+
+              def sample(*names):
+                  buf = io.BytesIO()
+                  with tarfile.open(fileobj=buf, mode="w:xz") as tar:
+                      for name in names:
+                          item = tarfile.TarInfo(ROOT + "/" + name)
+                          item.size = 1
+                          if name == "link":
+                              item.type = tarfile.SYMTYPE
+                              item.size = 0
+                          tar.addfile(item, io.BytesIO(b"x"))
+                  buf.seek(0)
+                  return buf
+
+              tree = {b"a": (b"100644", b"x")}
+              compare(sample("a"), tree.copy())
+              for names in [(), ("a", "a"), ("../a",), ("a", "link"), ("a", "b")]:
+                  reject(compare, sample(*names), tree.copy())
+              reject(compare, sample("a"), {b"a": (b"100644", b"y")})
+              reject(compare, sample("a"), {b"a": (b"100755", b"x")})
+              # In-memory tar headers only: no filesystem symlinks are created.
+              def metadata_sample(entries):
+                  buf = io.BytesIO()
+                  with tarfile.open(fileobj=buf, mode="w:xz") as tar:
+                      for name, kind, target, content in entries:
+                          item = tarfile.TarInfo(ROOT + "/" + name)
+                          item.type = kind
+                          item.linkname = target
+                          item.size = len(content)
+                          tar.addfile(item, io.BytesIO(content))
+                  buf.seek(0)
+                  return buf
+
+              regular = ("COPYING", tarfile.REGTYPE, "", b"license")
+              lib = ("COPYING.LIB", tarfile.SYMTYPE, "COPYING", b"")
+              lic = ("LICENSE", tarfile.SYMTYPE, "COPYING", b"")
+              expected_links = {b"COPYING": (b"100644", b"license"),
+                                **{p: (b"120000", target) for p, target in LICENSE_LINKS.items()}}
+              verify_tree_links(expected_links)
+              # Guard the tar reader itself: extractfile() must never receive a link.
+              from unittest.mock import patch
+              original_read = tarfile.TarFile.extractfile
+
+              def guarded_read(self, member, *args, **kwargs):
+                  if not (isinstance(member, tarfile.TarInfo) and member.isreg()):
+                      raise AssertionError("attempt to read a non-regular archive member")
+                  return original_read(self, member, *args, **kwargs)
+
+              with patch.object(tarfile.TarFile, "extractfile", guarded_read):
+                  compare(metadata_sample([regular, lib, lic]), expected_links.copy())
+                  compare(metadata_sample([lic, lib, regular]), expected_links.copy())
+                  bad_archives = [
+                      [regular, lib],  # Missing required link
+                      [regular, lib, lic, lic],  # Duplicate
+                      [regular, lib, lic, ("EXTRA", tarfile.SYMTYPE, "COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "/etc/passwd", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "../COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "./COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "COPYING.LIB", b"")],
+                      [regular, lib, ("LICENSE", tarfile.LNKTYPE, "COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.REGTYPE, "", b"COPYING")],
+                      [regular, lib, ("LICENSE", tarfile.DIRTYPE, "", b"")],
+                      [regular, lib, lic, ("LICENSE/child", tarfile.REGTYPE, "", b"x")],
+                      [regular, lib, lic, ("COPYING.LIB/child", tarfile.DIRTYPE, "", b"")],
+                      [regular, lib, lic, ("sub/LICENSE", tarfile.SYMTYPE, "COPYING", b"")],
+                      [lib, lic],  # Missing regular target
+                  ]
+                  for entries in bad_archives:
+                      reject(compare, metadata_sample(entries), expected_links.copy())
+
+              # Test invalid size directly (no malformed tar payload or filesystem link).
+              reject(license_link, b"LICENSE", b"COPYING", 1, None)
+              reject(license_link, b"LICENSE", b"COPYING", 0, [(0, 1)])
+              reject(verify_tree_links, {p: v for p, v in expected_links.items() if p != b"LICENSE"})
+              reject(verify_tree_links, {**expected_links, b"OTHER": (b"120000", b"COPYING")})
+              reject(verify_tree_links, {**expected_links, b"LICENSE": (b"120000", b"OTHER")})
+              reject(verify_tree_links, {**expected_links, b"COPYING": (b"120000", b"LICENSE")})
+              reject(verify_tree_links, {p: v for p, v in expected_links.items() if p != b"COPYING"})
+              for link_path, link_target in LICENSE_LINKS.items():
+                  git_link_header(link_path, LICENSE_LINK_BLOB, len(link_target))
+              reject(git_link_header, b"OTHER", LICENSE_LINK_BLOB, 7)
+              reject(git_link_header, b"LICENSE", b"0"*40, 7)
+              reject(git_link_header, b"LICENSE", LICENSE_LINK_BLOB, 8)
+              print("LICENSE_LINK_METADATA_SYNTHETIC_PASS", flush=True)
+              print("SYNTHETIC_TESTS_PASS", flush=True)
+
+
+          def inspect():
+              fetch("https://deb.debian.org/debian/pool/main/b/bubblewrap/"
+                    "bubblewrap_0.13.1.orig.tar.xz", "src", 129472)
+              data = Path("src").read_bytes()
+              require(len(data) == 129472 and hashlib.sha256(data).hexdigest() == SHA, "source")
+              print("archive", len(data), SHA)
+              fetch("https://keys.openpgp.org/vks/v1/by-fingerprint/" + FP, "key", 1048576)
+              gpg = ["gpg", "--no-options", "--batch", "--no-auto-key-retrieve", "--disable-dirmngr"]
+              listing = run(*gpg, "--with-colons", "--show-keys", "key", stderr=subprocess.DEVNULL)
+              records = [line.split(b":") for line in listing.splitlines()]
+              require([r[0] for r in records if r[0] in (b"pub", b"sec", b"ssb")] == [b"pub"]
+                      and next(r[9] for r in records if r[0] == b"fpr") == FP.encode(), "primary")
+              run(*gpg, "--import", "key", stderr=subprocess.DEVNULL)
+              run("git", "init", "--bare", "-q", "repo")
+
+              def git(*args):
+                  return run("git", "--git-dir=repo", *args, stderr=subprocess.DEVNULL)
+
+              ref = "refs/tags/" + TAG
+              git("-c", "fetch.fsckObjects=true", "-c", "http.followRedirects=false",
+                  "fetch", "--depth=1", "--no-tags", "--no-recurse-submodules",
+                  "https://github.com/containers/bubblewrap.git", ref + ":" + ref)
+              tag, commit, tree = [git("rev-parse", "--verify", ref + "^{" + kind + "}").strip().decode()
+                                   for kind in ("tag", "commit", "tree")]
+              print("candidate tag", tag, "commit", commit, "tree", tree)
+              verify_ids(tag, commit, tree)
+              print("PINNED_UPSTREAM_OBJECTS_MATCH")
+              raw = git("cat-file", "tag", tag)
+              require(raw.startswith(f"object {commit}\ntype commit\ntag {TAG}\n".encode())
+                      and raw.count(b"-----BEGIN PGP SIGNATURE-----") == 1
+                      and raw.endswith(b"-----END PGP SIGNATURE-----\n"), "signed tag")
+              offset = raw.index(b"-----BEGIN PGP SIGNATURE-----")
+              Path("payload").write_bytes(raw[:offset])
+              Path("sig").write_bytes(raw[offset:])
+              status = run(*gpg, "--status-fd", "1", "--verify", "sig", "payload",
+                           stderr=subprocess.DEVNULL)
+              print("candidate primary", FP, "signing key", signature(status, int(time.time())))
+              expected = {}
+              total = 0
+              for row in git("ls-tree", "-rz", "-l", tree).split(b"\0")[:-1]:
+                  meta, path = row.split(b"\t", 1)
+                  mode, kind, oid, size = meta.split()
+                  total += int(size)
+                  require(kind == b"blob" and mode in (b"100644", b"100755", b"120000")
+                          and path not in expected and total <= 16777216 and len(expected) < 10000,
+                          "unsupported tree")
+                  if mode == b"120000":
+                      git_link_header(path, oid, int(size))
+                      # cat-file blob reads the link's target STRING, not the target file.
+                      target = git("cat-file", "blob", oid)
+                      expected[path] = license_link(path, target, 0, None)
+                  else:
+                      require(path not in LICENSE_LINKS, "unexpected Git license link mode")
+                      expected[path] = (mode, git("cat-file", "blob", oid))
+              verify_tree_links(expected)
+              compare(io.BytesIO(data), expected)
+              print("LICENSE_LINK_METADATA_MATCH")
+              print("TAG_TREE_FILES_MATCH")
+
+
+          tests()
+          inspect()
+          PY
+      - name: Keep admission closed
+        if: always()
+        shell: bash
+        run: |
+          echo SOURCE_ADMISSION_BLOCKED
+          exit 1
