@@ -37,6 +37,8 @@ jobs:
           EXPECTED_TAG = "46ec5c413a3c1da265624ddac3a715b4d1bc487d"
           EXPECTED_COMMIT = "362936aea0d5c6e70f7af75d2d44b5a914cb4ba2"
           EXPECTED_TREE = "1f8ca393ab603ad2b03dc04ab6c1b2c64594f4fe"
+          LICENSE_LINKS = {b"COPYING.LIB": b"COPYING", b"LICENSE": b"COPYING"}
+          LICENSE_LINK_BLOB = b"d24842f3cdcf2e447f9a7a26fa387ad63f5c4b91"
 
 
           def require(ok, reason):
@@ -75,7 +77,28 @@ jobs:
               return v[0].decode()
 
 
+          def license_link(path, target, size, sparse):
+              # Compare only exact, root-level, pinned link metadata. Never dereference.
+              require(path in LICENSE_LINKS and target == LICENSE_LINKS[path]
+                      and size == 0 and not sparse, "unapproved symbolic link metadata")
+              return (b"120000", target)
+
+
+          def git_link_header(path, oid, size):
+              require(path in LICENSE_LINKS and oid == LICENSE_LINK_BLOB
+                      and size == len(LICENSE_LINKS[path]), "unexpected Git link")
+
+
+          def verify_tree_links(expected):
+              links = {p: data for p, (mode, data) in expected.items() if mode == b"120000"}
+              require(links == LICENSE_LINKS, "pinned license link set")
+              target = expected.get(b"COPYING")
+              require(target is not None and target[0] == b"100644", "license target must be regular")
+
+
           def compare(archive, expected):
+              # Keep a snapshot of declared paths so a directory cannot replace a file.
+              declared = set(expected)
               seen = set()
               total = 0
               with tarfile.open(fileobj=archive, mode="r|xz") as stream:
@@ -84,13 +107,22 @@ jobs:
                       require(i < 10000 and parts[0] == ROOT and m.name not in seen
                               and all(p not in ("", ".", "..") for p in parts), "archive path")
                       seen.add(m.name)
+                      relative = parts[1:]
+                      path = "/".join(relative).encode()
+                      require(not (len(relative) > 1 and relative[0].encode() in LICENSE_LINKS),
+                              "member below symbolic link")
                       if m.isdir():
-                          require(m.size == 0, "directory")
+                          require(m.size == 0 and path not in declared, "directory or path conflict")
+                          continue
+                      if m.issym():
+                          # Only read TarInfo fields; no extractfile(), extract(), or link creation.
+                          value = license_link(path, m.linkname.encode(), m.size, m.sparse)
+                          require(expected.pop(path, None) == value, "symbolic link differs from tree")
                           continue
                       total += m.size
                       require(m.type in (tarfile.REGTYPE, tarfile.AREGTYPE) and not m.sparse
                               and 0 <= m.size and total <= 16777216, "type or size")
-                      path = "/".join(parts[1:]).encode()
+                      require(path not in LICENSE_LINKS, "license link replaced by regular file")
                       data = stream.extractfile(m).read()
                       mode = b"100755" if m.mode & 0o111 else b"100644"
                       require(expected.pop(path, None) == (mode, data), "extra or different file")
@@ -138,6 +170,70 @@ jobs:
                   reject(compare, sample(*names), tree.copy())
               reject(compare, sample("a"), {b"a": (b"100644", b"y")})
               reject(compare, sample("a"), {b"a": (b"100755", b"x")})
+              # In-memory tar headers only: no filesystem symlinks are created.
+              def metadata_sample(entries):
+                  buf = io.BytesIO()
+                  with tarfile.open(fileobj=buf, mode="w:xz") as tar:
+                      for name, kind, target, content in entries:
+                          item = tarfile.TarInfo(ROOT + "/" + name)
+                          item.type = kind
+                          item.linkname = target
+                          item.size = len(content)
+                          tar.addfile(item, io.BytesIO(content))
+                  buf.seek(0)
+                  return buf
+
+              regular = ("COPYING", tarfile.REGTYPE, "", b"license")
+              lib = ("COPYING.LIB", tarfile.SYMTYPE, "COPYING", b"")
+              lic = ("LICENSE", tarfile.SYMTYPE, "COPYING", b"")
+              expected_links = {b"COPYING": (b"100644", b"license"),
+                                **{p: (b"120000", target) for p, target in LICENSE_LINKS.items()}}
+              verify_tree_links(expected_links)
+              # Guard the tar reader itself: extractfile() must never receive a link.
+              from unittest.mock import patch
+              original_read = tarfile.TarFile.extractfile
+
+              def guarded_read(self, member, *args, **kwargs):
+                  if not (isinstance(member, tarfile.TarInfo) and member.isreg()):
+                      raise AssertionError("attempt to read a non-regular archive member")
+                  return original_read(self, member, *args, **kwargs)
+
+              with patch.object(tarfile.TarFile, "extractfile", guarded_read):
+                  compare(metadata_sample([regular, lib, lic]), expected_links.copy())
+                  compare(metadata_sample([lic, lib, regular]), expected_links.copy())
+                  bad_archives = [
+                      [regular, lib],  # Missing required link
+                      [regular, lib, lic, lic],  # Duplicate
+                      [regular, lib, lic, ("EXTRA", tarfile.SYMTYPE, "COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "/etc/passwd", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "../COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "./COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.SYMTYPE, "COPYING.LIB", b"")],
+                      [regular, lib, ("LICENSE", tarfile.LNKTYPE, "COPYING", b"")],
+                      [regular, lib, ("LICENSE", tarfile.REGTYPE, "", b"COPYING")],
+                      [regular, lib, ("LICENSE", tarfile.DIRTYPE, "", b"")],
+                      [regular, lib, lic, ("LICENSE/child", tarfile.REGTYPE, "", b"x")],
+                      [regular, lib, lic, ("COPYING.LIB/child", tarfile.DIRTYPE, "", b"")],
+                      [regular, lib, lic, ("sub/LICENSE", tarfile.SYMTYPE, "COPYING", b"")],
+                      [lib, lic],  # Missing regular target
+                  ]
+                  for entries in bad_archives:
+                      reject(compare, metadata_sample(entries), expected_links.copy())
+
+              # Test invalid size directly (no malformed tar payload or filesystem link).
+              reject(license_link, b"LICENSE", b"COPYING", 1, None)
+              reject(license_link, b"LICENSE", b"COPYING", 0, [(0, 1)])
+              reject(verify_tree_links, {p: v for p, v in expected_links.items() if p != b"LICENSE"})
+              reject(verify_tree_links, {**expected_links, b"OTHER": (b"120000", b"COPYING")})
+              reject(verify_tree_links, {**expected_links, b"LICENSE": (b"120000", b"OTHER")})
+              reject(verify_tree_links, {**expected_links, b"COPYING": (b"120000", b"LICENSE")})
+              reject(verify_tree_links, {p: v for p, v in expected_links.items() if p != b"COPYING"})
+              for link_path, link_target in LICENSE_LINKS.items():
+                  git_link_header(link_path, LICENSE_LINK_BLOB, len(link_target))
+              reject(git_link_header, b"OTHER", LICENSE_LINK_BLOB, 7)
+              reject(git_link_header, b"LICENSE", b"0"*40, 7)
+              reject(git_link_header, b"LICENSE", LICENSE_LINK_BLOB, 8)
+              print("LICENSE_LINK_METADATA_SYNTHETIC_PASS", flush=True)
               print("SYNTHETIC_TESTS_PASS", flush=True)
 
 
@@ -183,16 +279,21 @@ jobs:
               for row in git("ls-tree", "-rz", "-l", tree).split(b"\0")[:-1]:
                   meta, path = row.split(b"\t", 1)
                   mode, kind, oid, size = meta.split()
-                  # Keep the no-link policy until human review; never create or follow links.
-                  if mode == b"120000":
-                      print("SOURCE_TREE_SYMLINK_BLOCKED", repr(path))
-                      raise ValueError("symbolic links require separate human review")
                   total += int(size)
-                  require(kind == b"blob" and mode in (b"100644", b"100755")
+                  require(kind == b"blob" and mode in (b"100644", b"100755", b"120000")
                           and path not in expected and total <= 16777216 and len(expected) < 10000,
                           "unsupported tree")
-                  expected[path] = (mode, git("cat-file", "blob", oid))
+                  if mode == b"120000":
+                      git_link_header(path, oid, int(size))
+                      # cat-file blob reads the link's target STRING, not the target file.
+                      target = git("cat-file", "blob", oid)
+                      expected[path] = license_link(path, target, 0, None)
+                  else:
+                      require(path not in LICENSE_LINKS, "unexpected Git license link mode")
+                      expected[path] = (mode, git("cat-file", "blob", oid))
+              verify_tree_links(expected)
               compare(io.BytesIO(data), expected)
+              print("LICENSE_LINK_METADATA_MATCH")
               print("TAG_TREE_FILES_MATCH")
 
 
